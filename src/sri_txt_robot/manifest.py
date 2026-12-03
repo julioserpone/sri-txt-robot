@@ -20,7 +20,7 @@ from __future__ import annotations
 
 import re
 
-from .models import AMBIENTE_POR_DEFECTO, TipoComprobante
+from .models import AMBIENTE_POR_DEFECTO, EstadoEmitido, TipoComprobante
 
 #: La clave de acceso del SRI tiene exactamente 49 dígitos.
 PATRON_CLAVE = re.compile(r"(?<!\d)(\d{49})(?!\d)")
@@ -149,6 +149,113 @@ def nombre_xml(
     para evitar colisiones cuando hay cientos de claves en un mismo período.
     """
     return f"{_carpeta(ruc, periodo, ambiente)}/{tipo.slug}-recibidas-{periodo}-xml/{clave_acceso}.xml"
+
+
+def nombre_txt_emitidas(
+    ruc: str,
+    periodo: str,
+    tipo: TipoComprobante,
+    estado: EstadoEmitido,
+    *,
+    ambiente: str = AMBIENTE_POR_DEFECTO,
+) -> str:
+    """Construye la clave del TXT mensual de comprobantes emitidos.
+
+    El portal entrega un reporte por estado de autorización, así que el nombre
+    conserva el esquema de recibidos y agrega el estado::
+
+        produccion/1758871873001/2026-11/
+            facturas-emitidas-2026-11-autorizados.txt
+    """
+    return f"{_carpeta(ruc, periodo, ambiente)}/{tipo.slug}-emitidas-{periodo}-{estado.slug}.txt"
+
+
+def nombre_claves_emitidas(
+    ruc: str,
+    periodo: str,
+    tipo: TipoComprobante,
+    estado: EstadoEmitido,
+    *,
+    ambiente: str = AMBIENTE_POR_DEFECTO,
+) -> str:
+    """Construye la clave del JSON con las claves del TXT de emitidos.
+
+    Conserva el nombre del TXT y agrega ``-claves.json``, igual que el flujo de
+    recibidos::
+
+        produccion/1758871873001/2026-11/
+            facturas-emitidas-2026-11-autorizados-claves.json
+    """
+    return f"{_carpeta(ruc, periodo, ambiente)}/{tipo.slug}-emitidas-{periodo}-{estado.slug}-claves.json"
+
+
+def nombre_ride(
+    ruc: str,
+    periodo: str,
+    tipo: TipoComprobante,
+    estado: EstadoEmitido,
+    clave_acceso: str,
+    *,
+    ambiente: str = AMBIENTE_POR_DEFECTO,
+) -> str:
+    """Construye la clave del RIDE (PDF) de un comprobante emitido.
+
+    Se separa por estado para que un comprobante que pasa de "Por Procesar" a
+    "Autorizado" no sobrescriba el PDF anterior::
+
+        produccion/1758871873001/2026-11/facturas-emitidas-2026-11-ride/
+            autorizados/<claveAcceso>.pdf
+    """
+    return f"{_carpeta(ruc, periodo, ambiente)}/{tipo.slug}-emitidas-{periodo}-ride/{estado.slug}/{clave_acceso}.pdf"
+
+
+def fusionar_reportes(contenidos: list[bytes] | tuple[bytes, ...]) -> bytes:
+    """Combina los reportes diarios de emitidos en uno mensual.
+
+    Cada descarga diaria trae su propio encabezado TSV. Se conserva el primero
+    y se concatenan las filas de todos los días, sin repetir comprobantes. La
+    deduplicación usa la columna ``CLAVE_ACCESO`` cuando está disponible; si no,
+    compara la fila completa. El resultado siempre usa ``LF`` y termina en
+    salto de línea.
+    """
+    encabezado = ""
+    filas: list[str] = []
+    claves_vistas: set[str] = set()
+    filas_vistas: set[str] = set()
+    indice_clave: int | None = None
+
+    for contenido in contenidos:
+        texto = contenido.decode("utf-8", errors="replace")
+        for linea in texto.splitlines():
+            limpia = linea.rstrip("\r")
+            if not limpia.strip():
+                continue
+
+            if not encabezado:
+                encabezado = limpia
+                columnas = [columna.strip().upper() for columna in encabezado.split(SEPARADOR)]
+                indice_clave = columnas.index(COLUMNA_CLAVE) if COLUMNA_CLAVE in columnas else None
+                continue
+
+            if limpia == encabezado:
+                continue
+
+            if indice_clave is not None:
+                campos = limpia.split(SEPARADOR)
+                clave = campos[indice_clave].strip() if len(campos) > indice_clave else ""
+                if clave:
+                    if clave in claves_vistas:
+                        continue
+                    claves_vistas.add(clave)
+            elif limpia in filas_vistas:
+                continue
+
+            filas_vistas.add(limpia)
+            filas.append(limpia)
+
+    if not encabezado:
+        return b""
+    return ("\n".join([encabezado, *filas]) + "\n").encode("utf-8")
 
 
 def _carpeta(ruc: str, periodo: str, ambiente: str) -> str:

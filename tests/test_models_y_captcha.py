@@ -8,7 +8,13 @@ import httpx
 import pytest
 
 from sri_txt_robot.captcha.anticaptcha import AntiCaptchaClient, AntiCaptchaError, CaptchaNoResueltoError
-from sri_txt_robot.models import Credenciales, Periodo
+from sri_txt_robot.models import (
+    Credenciales,
+    EstadoEmitido,
+    Flujo,
+    Periodo,
+    dias_del_periodo,
+)
 
 
 def test_un_ruc_de_13_digitos_no_exige_clave_adicional() -> None:
@@ -200,3 +206,44 @@ def test_el_saldo_se_lee_de_la_api(monkeypatch: pytest.MonkeyPatch) -> None:
 def test_la_fecha_no_afecta_al_periodo_por_defecto() -> None:
     # Guarda de que el cálculo del período no depende del reloj del sistema.
     assert date(2026, 1, 1).month == 1
+
+
+def test_los_estados_de_emitidos_aceptan_codigo_y_etiqueta() -> None:
+    assert EstadoEmitido.desde_texto("AUT") is EstadoEmitido.AUTORIZADO
+    assert EstadoEmitido.desde_texto("autorizados") is EstadoEmitido.AUTORIZADO
+    assert EstadoEmitido.desde_texto("No Autorizados") is EstadoEmitido.NO_AUTORIZADO
+    assert EstadoEmitido.desde_texto("por procesar") is EstadoEmitido.POR_PROCESAR
+    assert EstadoEmitido.NO_AUTORIZADO.slug == "no-autorizados"
+
+
+def test_un_estado_de_emitidos_desconocido_es_un_error() -> None:
+    with pytest.raises(ValueError, match="Estado de emisión desconocido"):
+        EstadoEmitido.desde_texto("ANULADO")
+
+
+def test_el_flujo_por_defecto_sigue_siendo_recibidos() -> None:
+    assert Flujo.desde_texto(None) is Flujo.RECIBIDOS
+    assert Flujo.desde_texto("emitidas") is Flujo.EMITIDOS
+    assert Flujo.desde_texto("ambos") is Flujo.AMBOS
+
+
+def test_el_mes_expande_todos_los_dias_hasta_hoy() -> None:
+    dias = dias_del_periodo(Periodo(2024, 6), date(2024, 6, 30))
+
+    assert len(dias) == 30
+    assert dias[0] == date(2024, 6, 1)
+    assert dias[-1] == date(2024, 6, 30)
+
+
+def test_el_mes_no_consulta_dias_futuros() -> None:
+    dias = dias_del_periodo(Periodo(2026, 12), date(2026, 12, 2))
+
+    assert dias == (date(2026, 12, 1), date(2026, 12, 2))
+
+
+def test_un_periodo_futuro_no_tiene_dias() -> None:
+    assert dias_del_periodo(Periodo(2027, 1), date(2026, 12, 2)) == ()
+
+
+def test_un_periodo_diario_solo_devuelve_ese_dia() -> None:
+    assert dias_del_periodo(Periodo(2024, 6, 26), date(2026, 12, 2)) == (date(2024, 6, 26),)

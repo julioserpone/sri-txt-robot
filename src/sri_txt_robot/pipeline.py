@@ -1,5 +1,11 @@
 """Orquestación del robot: RUC × período × tipo de comprobante.
 
+Atiende dos flujos del portal:
+
+- **recibidos**: una consulta mensual por tipo (comportamiento histórico).
+- **emitidos**: el portal solo filtra por día, así que el mes se recorre día a
+  día, se combinan los reportes y se guarda el RIDE de cada comprobante.
+
 El robot es **idempotente**: si el TXT de una combinación ya existe en el
 almacenamiento, no se vuelve a descargar salvo que se fuerce. Esto permite
 reintentar la invocación tras un fallo parcial sin repetir consultas ni volver
@@ -10,14 +16,39 @@ from __future__ import annotations
 
 from collections.abc import Callable
 from dataclasses import dataclass, field
-from datetime import UTC, datetime
+from datetime import UTC, date, datetime
 from pathlib import Path
 from typing import Any
 
 from .config import RobotConfig
 from .logging import obtener_logger
-from .manifest import extraer_claves, nombre_claves, nombre_manifiesto, nombre_txt
-from .models import ConfigRuc, Periodo, ResultadoDescarga, TipoComprobante
+from .manifest import (
+    extraer_claves,
+    fusionar_reportes,
+    nombre_claves,
+    nombre_claves_emitidas,
+    nombre_manifiesto,
+    nombre_txt,
+    nombre_txt_emitidas,
+)
+from .models import (
+    ConfigRuc,
+    EstadoEmitido,
+    Flujo,
+    Periodo,
+    ResultadoDescarga,
+    ResultadoEmitidas,
+    TipoComprobante,
+    dias_del_periodo,
+)
+from .portal.emitted import (
+    ConsultaEmitidosError,
+    consultar_y_descargar_emitidos,
+    navegar_a_emitidos,
+)
+from .portal.emitted import (
+    configurar_filtros as configurar_filtros_emitidos,
+)
 from .portal.login import iniciar_sesion
 from .portal.logout import cerrar_sesion
 from .portal.received import (
@@ -64,6 +95,34 @@ def _fusionar_descargas(
     return [por_tipo[tipo] for tipo in sorted(por_tipo)]
 
 
+def _fusionar_emitidas(
+    anteriores: dict[str, Any] | None,
+    nuevas: list[dict[str, Any]],
+) -> dict[str, Any]:
+    """Combina las descargas de emitidos del manifiesto previo y las nuevas.
+
+    Queda una entrada por ``(tipo, estado)`` y gana la más reciente. El bloque
+    ``emitidas`` es hermano de ``descargas``: la estructura de recibidos no
+    cambia para no romper a los consumidores actuales.
+    """
+    por_clave: dict[tuple[str, str], dict[str, Any]] = {}
+    for descarga in (anteriores or {}).get("descargas", []):
+        if isinstance(descarga, dict) and descarga.get("tipo") and descarga.get("estado"):
+            por_clave[(str(descarga["tipo"]), str(descarga["estado"]))] = descarga
+    for descarga in nuevas:
+        if descarga.get("tipo") and descarga.get("estado"):
+            por_clave[(str(descarga["tipo"]), str(descarga["estado"]))] = descarga
+
+    ordenadas = [por_clave[clave] for clave in sorted(por_clave)]
+    return {
+        "descargas": ordenadas,
+        "totalClaves": sum(int(descarga.get("totalClaves", 0)) for descarga in ordenadas),
+        "totalRides": sum(
+            int(descarga.get("totalRides", descarga.get("ridesDescargados", 0))) for descarga in ordenadas
+        ),
+    }
+
+
 @dataclass(frozen=True, slots=True)
 class Opciones:
     """Parámetros de una ejecución del robot."""
@@ -76,6 +135,12 @@ class Opciones:
     descargar_xmls: bool = True
     event_id: str = ""
     run_id: str = ""
+    #: Flujo a ejecutar: recibidos (por defecto), emitidos o ambos.
+    flujo: Flujo = Flujo.RECIBIDOS
+    #: Tipos del flujo de emitidos; si está vacío se usan los del RUC o los seis.
+    tipos_emitidos: tuple[TipoComprobante, ...] = ()
+    #: Estados de autorización de emitidos; si está vacío se consultan los tres.
+    estados_emitidos: tuple[EstadoEmitido, ...] = ()
 
 
 @dataclass(slots=True)
@@ -86,10 +151,19 @@ class Resumen:
     omitidos: list[str] = field(default_factory=list)
     sin_datos: list[str] = field(default_factory=list)
     fallos: list[dict[str, str]] = field(default_factory=list)
+    emitidas: list[ResultadoEmitidas] = field(default_factory=list)
 
     @property
     def total_claves(self) -> int:
         return sum(resultado.total_claves for resultado in self.resultados)
+
+    @property
+    def total_claves_emitidas(self) -> int:
+        return sum(resultado.total_claves for resultado in self.emitidas)
+
+    @property
+    def total_rides(self) -> int:
+        return sum(resultado.rides_descargados + resultado.rides_omitidos_existentes for resultado in self.emitidas)
 
     def a_dict(self) -> dict[str, Any]:
         return {
@@ -98,11 +172,14 @@ class Resumen:
             "sinDatos": self.sin_datos,
             "fallos": self.fallos,
             "totalClaves": self.total_claves,
+            "emitidas": [resultado.a_dict() for resultado in self.emitidas],
+            "totalClavesEmitidas": self.total_claves_emitidas,
+            "totalRides": self.total_rides,
         }
 
 
 class Robot:
-    """Descarga los TXT de comprobantes recibidos del portal del SRI."""
+    """Descarga comprobantes recibidos y emitidos del portal del SRI."""
 
     def __init__(
         self,
@@ -139,11 +216,19 @@ class Robot:
                 "rucs": [ruc.ruc for ruc in rucs],
                 "periodos": [periodo.clave for periodo in opciones.periodos],
                 "tipos": [tipo.value for tipo in opciones.tipos],
+                "tipos_emitidos": [tipo.value for tipo in opciones.tipos_emitidos],
+                "estados_emitidos": [estado.value for estado in opciones.estados_emitidos],
+                "flujo": opciones.flujo.value,
             },
         )
 
-        for ruc in rucs:
-            self._procesar_ruc(ruc, opciones, resumen)
+        if opciones.flujo in (Flujo.RECIBIDOS, Flujo.AMBOS):
+            for ruc in rucs:
+                self._procesar_ruc(ruc, opciones, resumen)
+
+        if opciones.flujo in (Flujo.EMITIDOS, Flujo.AMBOS):
+            for ruc in rucs:
+                self._procesar_ruc_emitidas(ruc, opciones, resumen)
 
         return resumen
 
@@ -226,6 +311,289 @@ class Robot:
         except Exception as error:  # noqa: BLE001 - se registra y se continúa con el siguiente RUC
             logger.exception("fallo al procesar el RUC", extra={"ruc": ruc.ruc})
             resumen.fallos.append({"ruc": ruc.ruc, "error": str(error)})
+
+    def _procesar_ruc_emitidas(self, ruc: ConfigRuc, opciones: Opciones, resumen: Resumen) -> None:
+        """Procesa comprobantes emitidos para un RUC.
+
+        El portal de emitidos filtra por **un día**, un tipo y un estado. El
+        pipeline expande cada período mensual en sus días (nunca posteriores a
+        hoy) y combina los TXT diarios en un único archivo mensual por tipo y
+        estado. Los RIDE se guardan en cuanto se consulta cada día.
+        """
+        tipos = opciones.tipos_emitidos or ruc.tipos_emitidos or tuple(TipoComprobante)
+        estados = opciones.estados_emitidos or tuple(EstadoEmitido)
+        if not tipos or not estados:
+            logger.warning("no hay tipos o estados de emitidos para procesar", extra={"ruc": ruc.ruc})
+            return
+
+        hoy = date.today()
+        pendientes: list[tuple[Periodo, tuple[date, ...], TipoComprobante, EstadoEmitido]] = []
+        periodos_tocados: dict[str, Periodo] = {}
+
+        for periodo in opciones.periodos:
+            dias = dias_del_periodo(periodo, hoy)
+            mes = Periodo(anio=periodo.anio, mes=periodo.mes)
+            if not dias:
+                logger.info(
+                    "período de emitidos sin días consultables",
+                    extra={"ruc": ruc.ruc, "periodo": periodo.clave},
+                )
+                resumen.sin_datos.append(f"{ruc.ruc}/{periodo.mes_clave}/emitidas")
+                continue
+
+            for tipo in tipos:
+                for estado in estados:
+                    if not opciones.forzar and self._emitidas_completas(
+                        ruc.ruc, periodo.mes_clave, tipo, estado, dias
+                    ):
+                        resumen.omitidos.append(f"{ruc.ruc}/{periodo.mes_clave}/emitidas/{tipo.value}/{estado.value}")
+                        continue
+                    pendientes.append((mes, dias, tipo, estado))
+                    periodos_tocados[mes.clave] = mes
+
+        if not pendientes:
+            return
+
+        logger.info(
+            "iniciando descarga de comprobantes emitidos",
+            extra={
+                "ruc": ruc.ruc,
+                "periodos": list(periodos_tocados),
+                "tipos": [tipo.value for tipo in tipos],
+                "estados": [estado.value for estado in estados],
+                "combinaciones": len(pendientes),
+            },
+        )
+
+        self._asegurar_runtime()
+        estado_sesion = self._ruta_estado(ruc.ruc)
+
+        try:
+            with Navegador(self._configuracion.portal, estado_sesion) as navegador:
+                pagina = navegador.pagina
+                if pagina is None:
+                    raise RuntimeError("No se pudo crear la página del navegador.")
+
+                iniciar_sesion(
+                    pagina,
+                    ruc.credenciales,
+                    self._selectores,
+                    self._url_entrada(),
+                )
+
+                try:
+                    navegar_a_emitidos(pagina, self._selectores)
+                    for periodo, dias, tipo, estado in pendientes:
+                        self._procesar_tipo_emitidas(
+                            pagina,
+                            ruc,
+                            periodo,
+                            dias,
+                            tipo,
+                            estado,
+                            opciones,
+                            resumen,
+                        )
+                    for periodo in periodos_tocados.values():
+                        self._guardar_manifiesto(ruc.ruc, periodo, resumen, opciones)
+                finally:
+                    if cerrar_sesion(pagina, self._selectores):
+                        navegador.olvidar_estado()
+        except Exception as error:  # noqa: BLE001 - se registra y se continúa con el siguiente RUC
+            logger.exception("fallo al procesar comprobantes emitidos del RUC", extra={"ruc": ruc.ruc})
+            resumen.fallos.append({"ruc": ruc.ruc, "flujo": "emitidos", "error": str(error)})
+
+    def _procesar_tipo_emitidas(
+        self,
+        pagina: Any,
+        ruc: ConfigRuc,
+        periodo: Periodo,
+        dias: tuple[date, ...],
+        tipo: TipoComprobante,
+        estado: EstadoEmitido,
+        opciones: Opciones,
+        resumen: Resumen,
+    ) -> None:
+        """Recorre los días de un mes para un tipo y estado de emitidos."""
+        directorio = self._directorio_descargas()
+        contenidos: list[bytes] = []
+        dias_consultados: list[str] = []
+        dias_con_datos = 0
+        dias_sin_datos: list[str] = []
+        rides_descargados = 0
+        rides_omitidos = 0
+        rutas_ride: list[str] = []
+        fallos: list[dict[str, str]] = []
+
+        for dia in dias:
+            try:
+                configurar_filtros_emitidos(pagina, self._selectores, dia, tipo, estado)
+                resultado = consultar_y_descargar_emitidos(
+                    pagina,
+                    self._selectores,
+                    directorio,
+                    almacenamiento=self._almacenamiento,
+                    ruc=ruc.ruc,
+                    periodo=periodo.mes_clave,
+                    tipo=tipo,
+                    estado=estado,
+                    ambiente=self._ambiente(),
+                    forzar=opciones.forzar,
+                )
+            except ConsultaEmitidosError as error:
+                logger.warning(
+                    "fallo al consultar emitidos de un día",
+                    extra={
+                        "ruc": ruc.ruc,
+                        "periodo": periodo.mes_clave,
+                        "tipo": tipo.value,
+                        "estado": estado.value,
+                        "dia": dia.isoformat(),
+                        "error": str(error),
+                    },
+                )
+                fallos.append({"dia": dia.isoformat(), "error": str(error)})
+                continue
+            except Exception as error:  # noqa: BLE001 - un día no debe detener el mes
+                logger.exception(
+                    "error inesperado al consultar emitidos de un día",
+                    extra={
+                        "ruc": ruc.ruc,
+                        "periodo": periodo.mes_clave,
+                        "tipo": tipo.value,
+                        "estado": estado.value,
+                        "dia": dia.isoformat(),
+                    },
+                )
+                fallos.append({"dia": dia.isoformat(), "error": str(error)})
+                continue
+
+            if resultado.sin_datos:
+                dias_consultados.append(dia.isoformat())
+                dias_sin_datos.append(dia.isoformat())
+                continue
+
+            dias_consultados.append(dia.isoformat())
+            dias_con_datos += 1
+            if resultado.contenido:
+                contenidos.append(resultado.contenido)
+            if resultado.resumen_ride is not None:
+                rides_descargados += resultado.resumen_ride.rides_descargados
+                rides_omitidos += resultado.resumen_ride.rides_omitidos_existentes
+                rutas_ride.extend(resultado.resumen_ride.rutas_pdf)
+                fallos.extend(resultado.resumen_ride.fallos)
+
+        if fallos:
+            resumen.fallos.extend(
+                {
+                    **fallo,
+                    "ruc": ruc.ruc,
+                    "periodo": periodo.mes_clave,
+                    "tipo": tipo.value,
+                    "estado": estado.value,
+                    "flujo": "emitidos",
+                }
+                for fallo in fallos
+            )
+
+        if not contenidos:
+            if dias_sin_datos or not fallos:
+                resumen.sin_datos.append(f"{ruc.ruc}/{periodo.mes_clave}/emitidas/{tipo.value}/{estado.value}")
+            return
+
+        contenido = fusionar_reportes(contenidos)
+        if not contenido.strip():
+            resumen.sin_datos.append(f"{ruc.ruc}/{periodo.mes_clave}/emitidas/{tipo.value}/{estado.value}")
+            return
+
+        claves = extraer_claves(contenido)
+        clave_txt = nombre_txt_emitidas(ruc.ruc, periodo.mes_clave, tipo, estado, ambiente=self._ambiente())
+        self._almacenamiento.guardar_txt(clave_txt, contenido)
+        self._almacenamiento.guardar_json(
+            nombre_claves_emitidas(ruc.ruc, periodo.mes_clave, tipo, estado, ambiente=self._ambiente()),
+            {
+                "ambiente": self._ambiente(),
+                "ruc": ruc.ruc,
+                "periodo": periodo.mes_clave,
+                "flujo": "emitidos",
+                "tipo": tipo.value,
+                "tipoEtiqueta": tipo.etiqueta,
+                "estado": estado.value,
+                "estadoEtiqueta": estado.etiqueta,
+                "archivo": clave_txt.rsplit("/", 1)[-1],
+                "total": len(claves),
+                "clavesAcceso": list(claves),
+            },
+        )
+
+        resumen.emitidas.append(
+            ResultadoEmitidas(
+                ruc=ruc.ruc,
+                periodo=periodo,
+                tipo=tipo,
+                estado=estado,
+                clave_txt=clave_txt,
+                claves_acceso=claves,
+                bytes_txt=len(contenido),
+                dias_consultados=len(dias_consultados),
+                dias_consultados_lista=tuple(dias_consultados),
+                dias_con_datos=dias_con_datos,
+                dias_sin_datos=tuple(dias_sin_datos),
+                rides_descargados=rides_descargados,
+                rides_omitidos_existentes=rides_omitidos,
+                rutas_ride=tuple(rutas_ride),
+            )
+        )
+
+        logger.info(
+            "TXT de emitidos guardado",
+            extra={
+                "ruc": ruc.ruc,
+                "periodo": periodo.mes_clave,
+                "tipo": tipo.value,
+                "estado": estado.value,
+                "dias": len(dias),
+                "dias_con_datos": dias_con_datos,
+                "claves": len(claves),
+                "rides": rides_descargados,
+                "bytes": len(contenido),
+            },
+        )
+
+    def _emitidas_completas(
+        self,
+        ruc: str,
+        periodo: str,
+        tipo: TipoComprobante,
+        estado: EstadoEmitido,
+        dias: tuple[date, ...],
+    ) -> bool:
+        """Indica si el TXT mensual ya cubre todos los días solicitados.
+
+        El TXT de emitidos se arma por día, así que no basta con que el archivo
+        exista: una ejecución a mitad de mes dejaría un reporte parcial que las
+        ejecuciones siguientes omitirían. Se compara la lista de días
+        consultados que quedó en el manifiesto con los días pedidos ahora.
+        """
+        clave_txt = nombre_txt_emitidas(ruc, periodo, tipo, estado, ambiente=self._ambiente())
+        if not self._almacenamiento.existe(clave_txt):
+            return False
+
+        clave_manifiesto = nombre_manifiesto(ruc, periodo, ambiente=self._ambiente())
+        manifiesto = self._almacenamiento.leer_json(clave_manifiesto)
+        emitidas = (manifiesto or {}).get("emitidas")
+        if not isinstance(emitidas, dict):
+            return False
+
+        solicitados = {dia.isoformat() for dia in dias}
+        for descarga in emitidas.get("descargas", []):
+            if not isinstance(descarga, dict):
+                continue
+            if str(descarga.get("tipo")) != tipo.value or str(descarga.get("estado")) != estado.value:
+                continue
+            consultados = {str(dia) for dia in descarga.get("diasConsultadosLista", [])}
+            return solicitados <= consultados
+        return False
 
     def _asegurar_runtime(self) -> None:
         """Prepara el entorno una sola vez por invocación, si hay trabajo."""
@@ -311,8 +679,7 @@ class Robot:
                 directorio_descargas=directorio,
             )
             resumen.fallos.extend(
-                {**fallo, "ruc": ruc.ruc, "periodo": periodo.clave, "tipo": tipo.value}
-                for fallo in resumen_xml.fallos
+                {**fallo, "ruc": ruc.ruc, "periodo": periodo.clave, "tipo": tipo.value} for fallo in resumen_xml.fallos
             )
             logger.info(
                 "XML de la tabla procesados",
@@ -409,6 +776,17 @@ class Robot:
         ]
         descargas = _fusionar_descargas(anterior, nuevas)
 
+        nuevas_emitidas = [
+            resultado.a_dict()
+            for resultado in resumen.emitidas
+            if resultado.ruc == ruc and resultado.periodo.mes_clave == periodo.mes_clave
+        ]
+        emitidas_anteriores = anterior.get("emitidas") if isinstance(anterior, dict) else None
+        emitidas = _fusionar_emitidas(
+            emitidas_anteriores if isinstance(emitidas_anteriores, dict) else None,
+            nuevas_emitidas,
+        )
+
         origen = "autotributo" if (opciones.event_id or opciones.run_id) else "manual"
         inicio = getattr(self, "_inicio", None)
         ejecucion = {
@@ -416,8 +794,13 @@ class Robot:
             "iniciado_en": inicio.isoformat() if inicio is not None else None,
             "finalizado_en": _ahora(),
             "estado": (
-                "ok" if not resumen.fallos
-                else ("partial" if (resumen.resultados or resumen.omitidos or resumen.sin_datos) else "failed")
+                "ok"
+                if not resumen.fallos
+                else (
+                    "partial"
+                    if (resumen.resultados or resumen.emitidas or resumen.omitidos or resumen.sin_datos)
+                    else "failed"
+                )
             ),
             "generadoEn": _ahora(),
         }
@@ -434,8 +817,11 @@ class Robot:
             "ruc": ruc,
             "periodo": periodo.clave,
             "generadoEn": _ahora(),
+            # Estructura de recibidos: se conserva intacta para autotributo.
             "descargas": descargas,
             "totalClaves": sum(descarga["totalClaves"] for descarga in descargas),
+            # Estructura propia del flujo de emitidos.
+            "emitidas": emitidas,
             "ejecucion": ejecucion,
             "ejecuciones": historico,
         }

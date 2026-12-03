@@ -4,9 +4,10 @@
 [![License](https://img.shields.io/badge/license-MIT-blue.svg)](LICENSE)
 
 Robot que entra al portal del SRI, resuelve el reCAPTCHA con el propio
-navegador, consulta los comprobantes electrónicos **recibidos** de uno o varios
-meses y descarga el reporte **TXT** de cada tipo de comprobante. Al terminar,
-cierra la sesión.
+navegador, consulta los comprobantes electrónicos **recibidos** y **emitidos**
+de uno o varios meses y descarga el reporte **TXT** de cada tipo de
+comprobante. En emitidos además guarda el **RIDE** (PDF) de cada comprobante.
+Al terminar, cierra la sesión.
 
 Es la pieza que falta entre el portal del SRI y el paquete
 [`sri-comprobantes-php`](https://github.com/julioserpone/sri-comprobantes-php):
@@ -33,7 +34,7 @@ consulta el XML autorizado de cada una por la API oficial.
 
 Verificados por inspección del portal y del manual oficial del SRI
 (*Comprobantes electrónicos / Manual de usuario - internet*, 21 páginas) en
-octubre de 2026:
+octubre de 2026. La pantalla de **emitidos** se verificó en diciembre de 2026:
 
 | Aspecto | Detalle |
 | --- | --- |
@@ -408,6 +409,170 @@ Desde PHP, la clave del JSON para un período se arma siempre igual:
 ```php
 $clave = "produccion/{$ruc}/{$periodo}/facturas-recibidas-{$periodo}-claves.json";
 ```
+
+### Comprobantes emitidos (ventas)
+
+La pantalla **Comprobantes electrónicos emitidos** es un flujo aparte. A
+diferencia de recibidos:
+
+- **no** usa reCAPTCHA;
+- solo consulta **un día** por vez (no tiene un "Todos" mensual);
+- filtra por **estado de autorización**: `AUT` (Autorizados), `NAT` (No
+  Autorizados) y `PPR` (Por Procesar);
+- entrega un TXT por consulta y un **RIDE en PDF** por cada fila de la tabla.
+
+El robot recorre el mes día a día, nunca más allá de hoy, consulta los tres
+estados y combina los TXT diarios en un único reporte mensual por tipo y
+estado. Los RIDE se guardan en S3 con la clave de acceso como nombre.
+
+Flujo interno:
+
+1. Inicia sesión una sola vez con el RUC y la clave del contribuyente.
+2. Abre *Comprobantes electrónicos emitidos* desde el menú de consultas.
+3. Para cada combinación **tipo × estado**, recorre todos los días del período
+   que ya ocurrieron.
+4. Por cada día fija fecha, estado y tipo, y pulsa **Consultar**.
+5. Si el portal responde "No existen datos", registra el día en `diasSinDatos`
+   y sigue con el siguiente.
+6. Si hay filas, descarga primero el **RIDE** de cada una (paginador incluido)
+   y después el **TXT** del día.
+7. Al terminar el mes, fusiona los TXT diarios en un solo archivo por tipo y
+   estado, deduplicando por `CLAVE_ACCESO`.
+8. Guarda el TXT, el JSON de claves, los RIDE y el manifiesto; cierra sesión.
+
+```bash
+# Un mes completo (todos los días hasta hoy), todos los estados
+sri-txt-robot descargar-emitidas --config config/robots.yaml -p 2024-06
+
+# Un solo día, un tipo y un estado
+sri-txt-robot descargar-emitidas \
+  --ruc 1758871873001 --perfil ~/.sri-txt-robot/perfil --visible \
+  -p 2024-06-26 -t 01 -e AUT
+
+# Varios tipos y estados (repetible)
+sri-txt-robot descargar-emitidas \
+  --config config/robots.yaml -p 2024-06 \
+  -t 01 -t 04 -e AUT -e NAT -e PPR
+
+# Volver a descargar aunque el TXT mensual ya exista
+sri-txt-robot descargar-emitidas --config config/robots.yaml -p 2024-06 --forzar
+```
+
+> Un período diario (`YYYY-MM-DD`) sirve para pruebas: escribe el mismo archivo
+> mensual, pero solo con las filas de ese día. El robot guarda en el manifiesto
+> qué días cubre cada TXT, así que al ejecutar después el período mensual
+> detecta el reporte parcial y lo recompone sin necesidad de `--forzar`.
+
+Los tipos por defecto salen de `tipos_emitidos` del RUC en el YAML. Si no
+está configurado se consultan los seis: `01`, `03`, `04`, `05`, `06` (guía de
+remisión, que no existe en recibidos) y `07`. En la línea de comandos, `--tipo`
+y `--estado` mandan sobre el YAML.
+
+Jerarquía de salida (misma que recibidos, con `emitidas`):
+
+```text
+<ambiente>/<ruc>/<periodo>/
+├── <tipo>-emitidas-<periodo>-autorizados.txt
+├── <tipo>-emitidas-<periodo>-autorizados-claves.json
+├── <tipo>-emitidas-<periodo>-no-autorizados.txt
+├── <tipo>-emitidas-<periodo>-por-procesar.txt
+├── <tipo>-emitidas-<periodo>-ride/
+│   ├── autorizados/<claveAcceso>.pdf
+│   ├── no-autorizados/<claveAcceso>.pdf
+│   └── por-procesar/<claveAcceso>.pdf
+└── manifest.json
+```
+
+Ejemplo real con el contribuyente de prueba (26/06/2024):
+
+```text
+produccion/1758871873001/2024-06/facturas-emitidas-2024-06-autorizados.txt
+produccion/1758871873001/2024-06/facturas-emitidas-2024-06-autorizados-claves.json
+produccion/1758871873001/2024-06/facturas-emitidas-2024-06-ride/autorizados/2606202401175887187300120010010000000185269653413.pdf
+```
+
+El TXT mensual conserva el encabezado del portal y concatena las filas de todos
+los días; si un comprobante aparece en más de un día se guarda una sola vez
+(deduplicación por `CLAVE_ACCESO`):
+
+```text
+COMPROBANTE  SERIE_COMPROBANTE  CLAVE_ACCESO  FECHA_AUTORIZACION  FECHA_EMISION  VALOR_SIN_IMPUESTOS  IVA  IMPORTE_TOTAL
+Factura      001-001-000000018  26062024...   26/06/2024 13:43:58  26/06/2024 ... 2202.27              0    2202.27
+```
+
+#### Manifiesto: recibidos intacto, emitidos aparte
+
+El manifiesto del período mantiene **exactamente** la estructura de recibidos
+(`descargas`, `totalClaves`, `ejecucion`, `ejecuciones`) y agrega un hermano
+`emitidas`. Así `autotributo` y cualquier consumidor actual siguen leyendo
+`manifest["descargas"]` sin cambios:
+
+```json
+{
+  "ambiente": "produccion",
+  "ruc": "1758871873001",
+  "periodo": "2024-06",
+  "descargas": [
+    { "tipo": "01", "claveTxt": ".../facturas-recibidas-2024-06.txt", "totalClaves": 128 }
+  ],
+  "totalClaves": 128,
+  "emitidas": {
+    "descargas": [
+      {
+        "tipo": "01",
+        "tipoEtiqueta": "Factura",
+        "estado": "AUT",
+        "estadoEtiqueta": "Autorizados",
+        "claveTxt": ".../facturas-emitidas-2024-06-autorizados.txt",
+        "bytes": 382,
+        "totalClaves": 2,
+        "diasConsultados": 30,
+        "diasConsultadosLista": ["2024-06-01", "..."],
+        "diasConDatos": 1,
+        "diasSinDatos": ["2024-06-01", "..."],
+        "ridesDescargados": 2,
+        "ridesOmitidosExistentes": 0,
+        "totalRides": 2,
+        "rutasRide": [".../facturas-emitidas-2024-06-ride/autorizados/<clave>.pdf"]
+      }
+    ],
+    "totalClaves": 2,
+    "totalRides": 2
+  },
+  "ejecucion": { "origen": "autotributo", "estado": "ok" },
+  "ejecuciones": []
+}
+```
+
+`totalClaves` de la raíz sigue siendo **solo de recibidos**; el total de
+emitidos vive en `emitidas.totalClaves`, para no alterar el contrato existente.
+
+#### Invocación desde Lambda
+
+El evento acepta el flujo de emitidos sin romper el contrato actual:
+
+```json
+{
+  "ruc": "1758871873001",
+  "periodos": ["2024-06"],
+  "flujo": "emitidos",
+  "tipos": ["01", "04"],
+  "estados_emitidos": ["AUT", "NAT", "PPR"],
+  "sealed_credentials": "base64(sodium_crypto_box_seal({...}))"
+}
+```
+
+- `flujo`: `recibidos` (por defecto), `emitidos` o `ambos`.
+- `emitidas: true` es un alias de `"flujo": "emitidos"`.
+- `tipos_emitidos` tiene prioridad sobre `tipos`; si se omite, se usan los
+  tipos del evento o los del YAML.
+- `estados_emitidos` (o `estados`) acepta `AUT`, `NAT`, `PPR` y sus etiquetas.
+  Si se omite, se consultan los tres.
+- Un período mensual se expande a todos sus días hasta hoy. Un período futuro
+  no abre el navegador y se registra en `sinDatos`.
+
+La respuesta y el callback incluyen `emitidas`, `totalClavesEmitidas` y
+`totalRides`, además de las claves de recibidos que ya existían.
 
 ---
 
@@ -1053,14 +1218,14 @@ para actualizarlo con un solo comando.
 ```text
 src/sri_txt_robot/
 ├── captcha/       anti-captcha (cliente API) + inyección del token
-├── portal/        navegación: login Keycloak, captcha, recibidos, cierre de sesión, navegador
+├── portal/        navegación: login Keycloak, captcha, recibidos, emitidos, cierre de sesión, navegador
 ├── callback.py    callback firmado (HMAC) y reintentos
 ├── config.py      configuración validada con pydantic
 ├── credentials.py credenciales selladas (sodium_crypto_box_seal)
-├── manifest.py    extracción de claves de acceso (módulo 11 del SRI)
-├── models.py      Período, tipo de comprobante, credenciales
+├── manifest.py    extracción de claves, nombres de archivo y fusión de reportes
+├── models.py      Período, tipo, estado de emisión, credenciales y resultados
 ├── period.py      años disponibles y período sugerido
-├── pipeline.py    orquestación RUC × período × tipo
+├── pipeline.py    orquestación RUC × período × tipo (recibidos y emitidos)
 ├── runtime.py     bootstrap desde S3 a /tmp (bundle y perfil)
 ├── storage.py     persistencia local o S3
 └── handler.py     entrada de AWS Lambda
@@ -1107,6 +1272,13 @@ el comando `calibrar` con un RUC de pruebas.
 - El robot puede descargar los XML de cada fila (`--descargar-xml`, activado
   por defecto); el paquete PHP sigue siendo la vía oficial para consultar el
   XML autorizado por clave.
+- En emitidos el portal solo permite consultar **un día por vez**. Un mes con
+  los seis tipos y los tres estados son 540 consultas; si se lanza desde
+  Lambda (límite de 15 minutos), conviene acotar `tipos`/`tipos_emitidos` y
+  `estados_emitidos`, o repartir el mes en varias invocaciones.
+- Los estados `NAT` y `PPR` pueden no tener filas aunque el comprobante exista:
+  el portal responde "No existen datos para los parámetros ingresados" y el
+  robot lo registra en `sinDatos`, sin escribir un TXT vacío.
 - El perfil de Chrome acumula en `localStorage` e `IndexedDB` un estado del
   portal que, tras una consulta aceptada, hace que la siguiente sesión reciba
   tokens rechazados. El robot limpia esas dos bases al abrir el perfil; si aun

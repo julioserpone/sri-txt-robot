@@ -87,6 +87,12 @@ menu:
     - 'a[href*="accederAplicacion.jspa?redireccion=57"]'
     - 'a:has-text("Comprobantes electrónicos recibidos")'
 
+  # La pantalla de emitidos no tiene URL limpia: se llega desde el menú de
+  # consultas con un postback JSF. Este enlace es el que hay que pulsar.
+  comprobantes_emitidos:
+    - 'a:has-text("Comprobantes electrónicos emitidos")'
+    - 'li:has-text("Comprobantes electrónicos emitidos") a'
+
 consulta:
   # URL de entrada a la aplicación JSF. **No** sirve la URL limpia
   # /comprobantes-electronicos-internet/pages/...: al abrirla sin el token de un
@@ -166,6 +172,68 @@ consulta:
   # Paginador: indica que no hay más páginas (botón desactivado).
   paginador_desactivado:
     - '.ui-paginator-next.ui-state-disabled'
+
+emitidas:
+  # Pantalla "Comprobantes electrónicos emitidos". Se abre desde el menú de
+  # consultas (postback JSF) usando esta URL de entrada. La pantalla no tiene
+  # reCAPTCHA; solo un filtro de fecha (un día), estado y tipo de comprobante.
+  # Verificado contra el portal real en diciembre de 2026.
+  url_directa: "https://srienlinea.sri.gob.ec/tuportal-internet/accederAplicacion.jspa?redireccion=60&idGrupo=58"
+
+  # Fecha de emisión (un solo día, formato DD/MM/AAAA).
+  fecha:
+    - '[id="frmPrincipal:calendarFechaDesde_input"]'
+
+  estado:
+    - '[id="frmPrincipal:cmbEstadoAutorizacion"]'
+
+  tipo_comprobante:
+    - '[id="frmPrincipal:cmbTipoComprobante"]'
+
+  # Botón "Consultar". En emitidos no dispara reCAPTCHA: actualiza el panel y
+  # la tabla por AJAX.
+  consultar:
+    - '[id="frmPrincipal:btnConsultar"]'
+    - '[name="frmPrincipal:btnConsultar"]'
+
+  # Enlace "Descargar reporte". Solo aparece cuando la consulta trajo filas.
+  descargar:
+    - '[id="frmPrincipal:lnkTxtlistado"]'
+    - 'a:has-text("Descargar reporte")'
+
+  # Tabla de comprobantes emitidos para el día, estado y tipo consultados.
+  tabla_resultados:
+    - '[id="frmPrincipal:tablaCompEmitidos"]'
+
+  # Contenedor de avisos del portal.
+  mensajes:
+    - '[id="formMessages:messages"]'
+    - ".ui-messages"
+
+  panel_resultados:
+    - '[id="frmPrincipal:panelListaComprobantes"]'
+
+  # Filas de la tabla. Columnas: Nro, Tipo y serie, Clave de acceso, fechas,
+  # valores, RIDE y documentos relacionados.
+  fila_tabla:
+    - '[id="frmPrincipal:tablaCompEmitidos_data"] tr'
+
+  # Enlace al RIDE (PDF) dentro de una fila. Ejemplo real:
+  # a[id="frmPrincipal:tablaCompEmitidos:0:lnkPdf"] (icono pdf.gif).
+  enlace_pdf_fila:
+    - 'a[id*=":lnkPdf"]'
+
+  # Celda con la clave de acceso de la fila (tercera columna).
+  celda_clave_acceso:
+    - 'td:nth-child(3)'
+
+  paginador_siguiente:
+    - '[id="frmPrincipal:tablaCompEmitidos_paginator_bottom"] .ui-paginator-next'
+    - ".ui-paginator-next"
+
+  paginador_desactivado:
+    - '[id="frmPrincipal:tablaCompEmitidos_paginator_bottom"] .ui-paginator-next.ui-state-disabled'
+    - ".ui-paginator-next.ui-state-disabled"
 
 captcha:
   # reCAPTCHA Enterprise con widget invisible. La clave pública está fija en el

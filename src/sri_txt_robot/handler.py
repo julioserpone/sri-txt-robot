@@ -41,7 +41,7 @@ from .credentials import (
     max_edad_desde_entorno,
 )
 from .logging import obtener_logger
-from .models import Periodo, TipoComprobante
+from .models import EstadoEmitido, Flujo, Periodo, TipoComprobante
 from .pipeline import Opciones, Resumen, Robot
 from .portal.selectors import Selectores
 from .runtime import asegurar_runtime
@@ -81,7 +81,11 @@ def handler(event: dict[str, Any], context: Any) -> dict[str, Any]:
         almacenamiento = crear_almacenamiento(configuracion)
 
         periodos = _periodos(event)
-        tipos = tuple(TipoComprobante.desde_codigo(codigo) for codigo in event.get("tipos", []) or [])
+        flujo = _flujo(event)
+        tipos = _tipos(event, "tipos")
+        tipos_emitidos = _tipos(event, "tipos_emitidos") or tipos
+        _validar_tipos_recibidos(tipos, flujo)
+        estados_emitidos = _estados(event)
         ambiente = configuracion.storage.ambiente
 
         robot = Robot(
@@ -98,6 +102,9 @@ def handler(event: dict[str, Any], context: Any) -> dict[str, Any]:
                 forzar=bool(event.get("forzar", False)),
                 event_id=event_id,
                 run_id=_texto(event.get("run_id")),
+                flujo=flujo,
+                tipos_emitidos=tipos_emitidos,
+                estados_emitidos=estados_emitidos,
             )
         )
 
@@ -208,7 +215,7 @@ def _estado(resumen: Resumen | None, error: str) -> str:
         return "failed"
     if not resumen.fallos:
         return "completed"
-    if resumen.resultados or resumen.omitidos or resumen.sin_datos:
+    if resumen.resultados or resumen.emitidas or resumen.omitidos or resumen.sin_datos:
         return "partial"
     return "failed"
 
@@ -248,6 +255,8 @@ def _primer_ruc(resumen: Resumen | None) -> str:
     if resumen is not None:
         for resultado in resumen.resultados:
             return resultado.ruc
+        for emitida in resumen.emitidas:
+            return emitida.ruc
     return ""
 
 
@@ -318,6 +327,54 @@ def _validar_robots(configuracion: RobotConfig) -> None:
 def _texto(valor: Any) -> str:
     """Normaliza un valor opcional del evento a texto sin espacios."""
     return str(valor).strip() if valor is not None else ""
+
+
+def _flujo(event: dict[str, Any]) -> Flujo:
+    """Resuelve el flujo del evento.
+
+    Acepta ``"flujo": "recibidos" | "emitidos" | "ambos"`` y, por comodidad,
+    la bandera ``"emitidas": true`` como alias de ``emitidos``. Sin ninguna de
+    las dos el comportamiento sigue siendo el de siempre: recibidos.
+    """
+    crudo = event.get("flujo")
+    if crudo:
+        return Flujo.desde_texto(str(crudo))
+    if event.get("emitidas") is True or event.get("emitidos") is True:
+        return Flujo.EMITIDOS
+    return Flujo.RECIBIDOS
+
+
+def _tipos(event: dict[str, Any], clave: str) -> tuple[TipoComprobante, ...]:
+    """Convierte una lista de códigos del evento en tipos (vacío = por defecto)."""
+    crudos = event.get(clave, []) or []
+    if isinstance(crudos, str):
+        crudos = [crudos]
+    return tuple(TipoComprobante.desde_codigo(str(codigo)) for codigo in crudos)
+
+
+def _estados(event: dict[str, Any]) -> tuple[EstadoEmitido, ...]:
+    """Convierte ``estados_emitidos``/``estados`` en estados de emisión."""
+    crudos = event.get("estados_emitidos", event.get("estados", [])) or []
+    if isinstance(crudos, str):
+        crudos = [crudos]
+    return tuple(EstadoEmitido.desde_texto(str(estado)) for estado in crudos)
+
+
+def _validar_tipos_recibidos(tipos: tuple[TipoComprobante, ...], flujo: Flujo) -> None:
+    """Rechaza tipos que no existen en la pantalla de recibidos.
+
+    ``06`` (guía de remisión) solo aparece en emitidos. Si el evento pide
+    ``ambos`` con ``"tipos": ["01", "06"]``, el flujo de recibidos ignoraría
+    la guía y ocultaría un error de configuración; es preferible avisar.
+    """
+    if flujo not in (Flujo.RECIBIDOS, Flujo.AMBOS):
+        return
+    invalidos = [tipo.value for tipo in tipos if not tipo.es_recibido]
+    if invalidos:
+        raise ValueError(
+            f"Los tipos {', '.join(invalidos)} no existen en comprobantes recibidos. "
+            "Use 'tipos_emitidos' para el flujo de emitidos."
+        )
 
 
 def _periodos(event: dict[str, Any]) -> tuple[Periodo, ...]:

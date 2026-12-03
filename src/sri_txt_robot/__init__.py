@@ -1,4 +1,4 @@
-"""Robot de descarga de TXT de comprobantes electrónicos recibidos del SRI."""
+"""Robot de descarga de comprobantes electrónicos recibidos y emitidos del SRI."""
 
 from __future__ import annotations
 

@@ -8,7 +8,7 @@ Así, adaptar el robot a un cambio del portal no exige tocar el código.
 
 from __future__ import annotations
 
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any
 
@@ -30,6 +30,9 @@ class Selectores:
     consulta: dict[str, list[str]]
     captcha: dict[str, list[str]]
     sesion: dict[str, list[str]]
+    #: Pantalla de comprobantes emitidos. Tiene un valor por defecto para que
+    #: los archivos de selectores antiguos (sin esta sección) sigan cargando.
+    emitidas: dict[str, list[str]] = field(default_factory=dict)
 
     @classmethod
     def cargar(cls, path: str | Path) -> Selectores:
@@ -48,6 +51,7 @@ class Selectores:
             consulta=_grupo(datos, "consulta"),
             captcha=_grupo(datos, "captcha"),
             sesion=_grupo(datos, "sesion"),
+            emitidas=_grupo(datos, "emitidas"),
         )
 
     def grupo(self, pantalla: str, clave: str) -> list[str]:
@@ -59,6 +63,7 @@ class Selectores:
             "consulta": self.consulta,
             "captcha": self.captcha,
             "sesion": self.sesion,
+            "emitidas": self.emitidas,
         }
         return grupos[pantalla].get(clave, [])
 
