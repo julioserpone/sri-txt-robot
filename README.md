@@ -421,9 +421,12 @@ diferencia de recibidos:
   Autorizados) y `PPR` (Por Procesar);
 - entrega un TXT por consulta y un **RIDE en PDF** por cada fila de la tabla.
 
-El robot recorre el mes día a día, nunca más allá de hoy, consulta los tres
-estados y combina los TXT diarios en un único reporte mensual por tipo y
-estado. Los RIDE se guardan en S3 con la clave de acceso como nombre.
+El robot recorre el mes día a día, nunca más allá de **ayer** (el portal exige
+una fecha estrictamente anterior al día actual, incluso para el mes en curso),
+consulta los tres estados y combina los TXT diarios en un único reporte mensual
+por tipo y estado. Los RIDE se guardan en S3 con la clave de acceso como
+nombre. El "hoy" se calcula en la zona horaria de Ecuador, no en UTC, porque
+Lambda corre en UTC y de noche ya sería el día siguiente.
 
 Flujo interno:
 
@@ -441,7 +444,7 @@ Flujo interno:
 8. Guarda el TXT, el JSON de claves, los RIDE y el manifiesto; cierra sesión.
 
 ```bash
-# Un mes completo (todos los días hasta hoy), todos los estados
+# Un mes completo (todos los días hasta ayer), todos los estados
 sri-txt-robot descargar-emitidas --config config/robots.yaml -p 2024-06
 
 # Un solo día, un tipo y un estado
@@ -568,11 +571,17 @@ El evento acepta el flujo de emitidos sin romper el contrato actual:
   tipos del evento o los del YAML.
 - `estados_emitidos` (o `estados`) acepta `AUT`, `NAT`, `PPR` y sus etiquetas.
   Si se omite, se consultan los tres.
-- Un período mensual se expande a todos sus días hasta hoy. Un período futuro
-  no abre el navegador y se registra en `sinDatos`.
+- Un período mensual se expande a todos sus días hasta **ayer**. El día de hoy
+  se excluye porque el portal exige una fecha estrictamente anterior; el
+  cálculo usa la hora de Ecuador. Un período futuro no abre el navegador y se
+  registra en `sinDatos`.
 
 La respuesta y el callback incluyen `emitidas`, `totalClavesEmitidas` y
 `totalRides`, además de las claves de recibidos que ya existían.
+
+Para el contrato completo de consumo desde `autotributo` (payload, rutas S3,
+manifiesto, JSON de claves, formato del TXT y checklist de integración), vea
+[`docs/integracion-autotributo.md`](docs/integracion-autotributo.md).
 
 ---
 

@@ -27,7 +27,7 @@ from __future__ import annotations
 
 import os
 import shutil
-from datetime import UTC, date, datetime
+from datetime import UTC, datetime
 from pathlib import Path
 from typing import Any
 from uuid import uuid4
@@ -41,7 +41,7 @@ from .credentials import (
     max_edad_desde_entorno,
 )
 from .logging import obtener_logger
-from .models import EstadoEmitido, Flujo, Periodo, TipoComprobante
+from .models import EstadoEmitido, Flujo, Periodo, TipoComprobante, hoy_en_ecuador
 from .pipeline import Opciones, Resumen, Robot
 from .portal.selectors import Selectores
 from .runtime import asegurar_runtime
@@ -401,7 +401,7 @@ def _periodos(event: dict[str, Any]) -> tuple[Periodo, ...]:
     if periodos:
         return tuple(periodos)
 
-    hoy = date.today()
+    hoy = hoy_en_ecuador()
     if hoy.month == 1:
         return (Periodo(anio=hoy.year - 1, mes=12),)
     return (Periodo(anio=hoy.year, mes=hoy.month - 1),)

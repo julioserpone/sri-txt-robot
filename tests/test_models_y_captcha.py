@@ -227,18 +227,19 @@ def test_el_flujo_por_defecto_sigue_siendo_recibidos() -> None:
     assert Flujo.desde_texto("ambos") is Flujo.AMBOS
 
 
-def test_el_mes_expande_todos_los_dias_hasta_hoy() -> None:
+def test_el_mes_expande_los_dias_anteriores_a_hoy() -> None:
+    # El portal exige una fecha estrictamente menor al día actual.
     dias = dias_del_periodo(Periodo(2024, 6), date(2024, 6, 30))
 
-    assert len(dias) == 30
+    assert len(dias) == 29
     assert dias[0] == date(2024, 6, 1)
-    assert dias[-1] == date(2024, 6, 30)
+    assert dias[-1] == date(2024, 6, 29)
 
 
-def test_el_mes_no_consulta_dias_futuros() -> None:
+def test_el_mes_en_curso_no_consulta_hoy_ni_dias_futuros() -> None:
     dias = dias_del_periodo(Periodo(2026, 12), date(2026, 12, 2))
 
-    assert dias == (date(2026, 12, 1), date(2026, 12, 2))
+    assert dias == (date(2026, 12, 1),)
 
 
 def test_un_periodo_futuro_no_tiene_dias() -> None:
@@ -247,3 +248,7 @@ def test_un_periodo_futuro_no_tiene_dias() -> None:
 
 def test_un_periodo_diario_solo_devuelve_ese_dia() -> None:
     assert dias_del_periodo(Periodo(2024, 6, 26), date(2026, 12, 2)) == (date(2024, 6, 26),)
+
+
+def test_un_periodo_diario_de_hoy_no_se_consulta() -> None:
+    assert dias_del_periodo(Periodo(2026, 12, 2), date(2026, 12, 2)) == ()

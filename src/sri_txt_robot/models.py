@@ -5,9 +5,15 @@ from __future__ import annotations
 import calendar
 import unicodedata
 from dataclasses import dataclass, field
-from datetime import date
+from datetime import date, datetime
 from enum import StrEnum
 from typing import Any
+from zoneinfo import ZoneInfo
+
+#: El portal del SRI usa la hora de Ecuador (UTC-5). Lambda corre en UTC, así
+#: que el día "de hoy" debe calcularse en esta zona para no consultar fechas
+#: que el portal todavía considera futuras.
+ZONA_HORARIA_SRI = ZoneInfo("America/Guayaquil")
 
 #: Etiquetas del desplegable "Tipo de comprobante" del portal, tomadas de las
 #: pantallas reales. Coinciden letra por letra con las opciones del ``select``.
@@ -267,23 +273,29 @@ class Periodo:
         return cls(anio=anio, mes=mes, dia=dia)
 
 
-def dias_del_periodo(periodo: Periodo, hoy: date) -> tuple[date, ...]:
-    """Días del período que ya ocurrieron, en orden.
+def hoy_en_ecuador() -> date:
+    """Devuelve la fecha actual en la zona horaria del portal del SRI."""
+    return datetime.now(tz=ZONA_HORARIA_SRI).date()
 
-    La pantalla de emitidos solo admite una fecha de emisión. Para un mes se
-    recorren todos sus días, pero nunca se consulta un día posterior a hoy: el
-    portal lo rechazaría con "la fecha ingresada debe ser menor a la fecha
-    actual". Un período futuro devuelve una tupla vacía.
+
+def dias_del_periodo(periodo: Periodo, hoy: date) -> tuple[date, ...]:
+    """Días del período que el portal permite consultar, en orden.
+
+    La pantalla de emitidos solo admite una fecha de emisión y exige que sea
+    **estrictamente menor** a la fecha actual: el propio día de hoy se rechaza
+    con "la fecha ingresada debe ser menor a la fecha actual". Por eso se
+    recorren los días anteriores a ``hoy`` (calculado en hora de Ecuador). Un
+    período futuro devuelve una tupla vacía.
     """
     if periodo.dia is not None:
         candidato = date(periodo.anio, periodo.mes, periodo.dia)
-        return (candidato,) if candidato <= hoy else ()
+        return (candidato,) if candidato < hoy else ()
 
     ultimo = calendar.monthrange(periodo.anio, periodo.mes)[1]
     dias: list[date] = []
     for dia in range(1, ultimo + 1):
         candidato = date(periodo.anio, periodo.mes, dia)
-        if candidato > hoy:
+        if candidato >= hoy:
             break
         dias.append(candidato)
     return tuple(dias)

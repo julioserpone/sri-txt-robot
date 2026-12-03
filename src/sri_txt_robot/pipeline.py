@@ -40,6 +40,7 @@ from .models import (
     ResultadoEmitidas,
     TipoComprobante,
     dias_del_periodo,
+    hoy_en_ecuador,
 )
 from .portal.emitted import (
     ConsultaEmitidosError,
@@ -326,7 +327,7 @@ class Robot:
             logger.warning("no hay tipos o estados de emitidos para procesar", extra={"ruc": ruc.ruc})
             return
 
-        hoy = date.today()
+        hoy = hoy_en_ecuador()
         pendientes: list[tuple[Periodo, tuple[date, ...], TipoComprobante, EstadoEmitido]] = []
         periodos_tocados: dict[str, Periodo] = {}
 
