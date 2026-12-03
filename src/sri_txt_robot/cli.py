@@ -20,7 +20,7 @@ from .config import ConfigError, RobotConfig, RobotEntry, cargar_config, validar
 from .credentials import CredencialesError, generar_par_claves, sellar_credenciales
 from .logging import configurar_logging, obtener_logger
 from .manifest import extraer_claves
-from .models import Periodo, TipoComprobante
+from .models import EstadoEmitido, Flujo, Periodo, TipoComprobante
 from .period import disponibilidad, sugerir_periodo
 from .pipeline import Opciones, Robot
 from .portal.login import iniciar_sesion
@@ -33,7 +33,7 @@ logger = obtener_logger(__name__)
 
 app = typer.Typer(
     name="sri-txt-robot",
-    help="Descarga del portal del SRI los TXT de comprobantes electrónicos recibidos.",
+    help="Descarga del portal del SRI los comprobantes electrónicos recibidos y emitidos.",
     no_args_is_help=True,
     add_completion=False,
 )
@@ -136,6 +136,15 @@ def descargar(
 
     periodos_objetivo = _resolver_periodos(periodos)
     tipos_objetivo = tuple(TipoComprobante.desde_codigo(codigo) for codigo in (tipos or []))
+    invalidos = [tipo.value for tipo in tipos_objetivo if not tipo.es_recibido]
+    if invalidos:
+        typer.secho(
+            f"Los tipos {', '.join(invalidos)} no existen en comprobantes recibidos. "
+            "Use 'descargar-emitidas' para guías de remisión.",
+            fg=typer.colors.RED,
+            err=True,
+        )
+        raise typer.Exit(code=2)
 
     for periodo_objetivo in periodos_objetivo:
         estado = disponibilidad(periodo_objetivo.anio, periodo_objetivo.mes, date.today())
@@ -157,6 +166,132 @@ def descargar(
             ruc=ruc or "",
             forzar=forzar,
             descargar_xmls=descargar_xmls,
+        )
+    )
+
+    typer.echo(json.dumps(resumen.a_dict(), ensure_ascii=False, indent=2))
+
+    if resumen.fallos:
+        raise typer.Exit(code=1)
+
+
+@app.command("descargar-emitidas")
+def descargar_emitidas(
+    config: Annotated[
+        Path,
+        typer.Option(
+            "--config",
+            "-c",
+            help="Archivo YAML de configuración. Opcional si pasa --ruc y --password.",
+        ),
+    ] = Path(CONFIG_POR_DEFECTO),
+    selectores: Annotated[
+        Path | None,
+        typer.Option("--selectors", "-s", help="Archivo YAML de selectores."),
+    ] = None,
+    periodos: Annotated[
+        list[str] | None,
+        typer.Option(
+            "--periodo",
+            "-p",
+            help=(
+                "Período a descargar en formato YYYY-MM o YYYY-MM-DD. Repetible. "
+                "El mes se recorre día a día, nunca más allá de hoy."
+            ),
+        ),
+    ] = None,
+    ruc: Annotated[
+        str | None,
+        typer.Option("--ruc", "-r", help="RUC (13 dígitos) o cédula (10) del contribuyente."),
+    ] = None,
+    password: Annotated[
+        str | None,
+        typer.Option(
+            "--password",
+            "-w",
+            help="Clave del portal. Si se omite junto a --ruc, se pregunta de forma oculta.",
+        ),
+    ] = None,
+    api_key: Annotated[
+        str | None,
+        typer.Option(
+            "--api-key",
+            help="Clave de anti-captcha (heredada). La pantalla de emitidos no la usa.",
+        ),
+    ] = None,
+    perfil: Annotated[
+        str | None,
+        typer.Option("--perfil", help="Carpeta del perfil de Chrome dedicado."),
+    ] = None,
+    salida: Annotated[
+        str | None,
+        typer.Option("--salida", help="Carpeta donde guardar los TXT (por defecto ./datos)."),
+    ] = None,
+    ambiente: Annotated[
+        str | None,
+        typer.Option("--ambiente", help="Entorno de los datos: dev, test o produccion."),
+    ] = None,
+    visible: Annotated[
+        bool,
+        typer.Option("--visible", help="Muestra la ventana de Chrome."),
+    ] = False,
+    tipos: Annotated[
+        list[str] | None,
+        typer.Option(
+            "--tipo",
+            "-t",
+            help="Tipo de comprobante emitido a descargar (01, 03, 04, 05, 06 o 07). Repetible.",
+        ),
+    ] = None,
+    estados: Annotated[
+        list[str] | None,
+        typer.Option(
+            "--estado",
+            "-e",
+            help="Estado de autorización: AUT, NAT o PPR. Repetible. Por defecto, los tres.",
+        ),
+    ] = None,
+    forzar: Annotated[
+        bool,
+        typer.Option("--forzar", help="Vuelve a descargar aunque el TXT ya exista."),
+    ] = False,
+    log_nivel: Annotated[str, typer.Option("--log-nivel", help="Nivel de log.")] = "INFO",
+) -> None:
+    """Descarga los comprobantes electrónicos **emitidos** del mes.
+
+    El portal de emitidos solo consulta un día a la vez, así que el robot
+    recorre el mes completo (hasta hoy) y combina los reportes diarios en un
+    TXT mensual por tipo y estado. También guarda el RIDE (PDF) de cada fila.
+    """
+    configurar_logging(log_nivel)
+
+    configuracion = _construir_configuracion(
+        config,
+        ruc=ruc,
+        password=_pedir_password(ruc, password),
+        api_key=api_key,
+        perfil=perfil,
+        salida=salida,
+        ambiente=ambiente,
+        visible=visible,
+    )
+    catalogo = _cargar_selectores(_ruta_selectores(selectores))
+
+    periodos_objetivo = _resolver_periodos(periodos)
+    tipos_objetivo = tuple(TipoComprobante.desde_codigo(codigo) for codigo in (tipos or []))
+    estados_objetivo = tuple(EstadoEmitido.desde_texto(valor) for valor in (estados or []))
+
+    almacenamiento = crear_almacenamiento(configuracion)
+    robot = Robot(configuracion, catalogo, almacenamiento)
+
+    resumen = robot.ejecutar(
+        Opciones(
+            periodos=periodos_objetivo,
+            ruc=ruc or "",
+            forzar=forzar,
+            flujo=Flujo.EMITIDOS,
+            tipos_emitidos=tipos_objetivo,
+            estados_emitidos=estados_objetivo,
         )
     )
 

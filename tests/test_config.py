@@ -288,3 +288,49 @@ robots: []
 
     with pytest.raises(Exception, match="Ambiente inválido"):
         cargar_config(ruta)
+
+
+def test_los_tipos_emitidos_se_configuran_aparte_de_los_recibidos(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setenv("SRI_PASSWORD_1790012345001", "secreto")
+    ruta = _escribir(
+        tmp_path,
+        """
+version: 1
+storage:
+  local_dir: "./datos"
+robots:
+  - ruc: "1790012345001"
+    password_env: "SRI_PASSWORD_1790012345001"
+    tipos: ["01"]
+    tipos_emitidos: ["01", "06"]
+""",
+    )
+
+    configuracion = cargar_config(ruta)
+    ruc = configuracion.rucs_activos()[0]
+
+    assert ruc.tipos == (TipoComprobante.FACTURA,)
+    assert ruc.tipos_emitidos == (TipoComprobante.FACTURA, TipoComprobante.GUIA_REMISION)
+
+
+def test_la_guia_de_remision_no_se_acepta_entre_los_tipos_recibidos(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setenv("SRI_PASSWORD_1790012345001", "secreto")
+    ruta = _escribir(
+        tmp_path,
+        """
+version: 1
+storage:
+  local_dir: "./datos"
+robots:
+  - ruc: "1790012345001"
+    password_env: "SRI_PASSWORD_1790012345001"
+    tipos: ["01", "06"]
+""",
+    )
+
+    with pytest.raises(ConfigError, match="tipos_emitidos"):
+        cargar_config(ruta).rucs_activos()

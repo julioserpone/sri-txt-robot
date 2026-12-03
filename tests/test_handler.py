@@ -15,6 +15,7 @@ from sri_txt_robot.credentials import (
     generar_par_claves,
     sellar_credenciales,
 )
+from sri_txt_robot.models import EstadoEmitido, Flujo, TipoComprobante
 from sri_txt_robot.pipeline import Resumen
 
 RUC = "1790012345001"
@@ -212,3 +213,42 @@ robots:
     robot = _RobotFalso.instancias[-1]
     assert robot.configuracion.robots[0].ruc == RUC
     assert robot.configuracion.robots[0].a_config_ruc().credenciales.password == CLAVE
+
+
+def test_handler_activa_el_flujo_de_emitidas(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    _instalar_dobles(monkeypatch)
+    ruta = _escribir_configuracion(tmp_path, "robots: []")
+    monkeypatch.setenv("SRI_ROBOT_CONFIG", str(ruta))
+
+    handler.handler(
+        {
+            "periodo": "2024-06",
+            "flujo": "emitidos",
+            "tipos": ["01", "06"],
+            "estados_emitidos": ["AUT", "NAT"],
+        },
+        None,
+    )
+
+    opciones = _RobotFalso.instancias[-1].opciones
+    assert opciones.flujo is Flujo.EMITIDOS
+    assert opciones.tipos == (TipoComprobante.FACTURA, TipoComprobante.GUIA_REMISION)
+    assert opciones.tipos_emitidos == opciones.tipos
+    assert opciones.estados_emitidos == (
+        EstadoEmitido.AUTORIZADO,
+        EstadoEmitido.NO_AUTORIZADO,
+    )
+
+
+def test_handler_acepta_la_bandera_emitidas(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    _instalar_dobles(monkeypatch)
+    ruta = _escribir_configuracion(tmp_path, "robots: []")
+    monkeypatch.setenv("SRI_ROBOT_CONFIG", str(ruta))
+
+    handler.handler({"periodo": "2024-06", "emitidas": True, "tipos": ["01"]}, None)
+
+    assert _RobotFalso.instancias[-1].opciones.flujo is Flujo.EMITIDOS

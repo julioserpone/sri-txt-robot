@@ -6,12 +6,16 @@ import pytest
 
 from sri_txt_robot.manifest import (
     extraer_claves,
+    fusionar_reportes,
     nombre_claves,
+    nombre_claves_emitidas,
     nombre_manifiesto,
+    nombre_ride,
     nombre_txt,
+    nombre_txt_emitidas,
     verificador_valido,
 )
-from sri_txt_robot.models import TipoComprobante
+from sri_txt_robot.models import EstadoEmitido, TipoComprobante
 
 #: Clave válida generada con AccessKeyGenerator del paquete sri-comprobantes-php.
 CLAVE_VALIDA = "1509202601179001234500120010010000001231234567812"
@@ -127,6 +131,57 @@ def test_los_valores_del_portal_no_se_confunden_con_codigos_oficiales() -> None:
     assert TipoComprobante.NOTA_CREDITO.valor_portal == "3"
     assert TipoComprobante.NOTA_DEBITO.valor_portal == "4"
     assert TipoComprobante.RETENCION.valor_portal == "6"
+
+
+def test_los_nombres_de_emitidas_espejan_a_los_de_recibidas() -> None:
+    ruc, periodo = "1758871873001", "2024-06"
+    estado = EstadoEmitido.AUTORIZADO
+
+    assert nombre_txt_emitidas(ruc, periodo, TipoComprobante.FACTURA, estado, ambiente="produccion") == (
+        "produccion/1758871873001/2024-06/facturas-emitidas-2024-06-autorizados.txt"
+    )
+    assert nombre_claves_emitidas(ruc, periodo, TipoComprobante.FACTURA, estado) == (
+        "dev/1758871873001/2024-06/facturas-emitidas-2024-06-autorizados-claves.json"
+    )
+    assert nombre_ride(
+        ruc,
+        periodo,
+        TipoComprobante.FACTURA,
+        estado,
+        "2606202401175887187300120010010000000185269653413",
+    ) == (
+        "dev/1758871873001/2024-06/facturas-emitidas-2024-06-ride/"
+        "autorizados/2606202401175887187300120010010000000185269653413.pdf"
+    )
+
+
+def test_la_guia_de_remision_tiene_nombre_y_valor_de_portal_en_emitidas() -> None:
+    assert TipoComprobante.GUIA_REMISION.slug == "guias-remision"
+    assert TipoComprobante.GUIA_REMISION.valor_portal_emitidos == "5"
+    assert TipoComprobante.GUIA_REMISION.es_recibido is False
+
+
+def test_fusionar_reportes_conserva_el_encabezado_y_deduplica_por_clave() -> None:
+    encabezado = (
+        b"COMPROBANTE\tSERIE_COMPROBANTE\tCLAVE_ACCESO\tFECHA_AUTORIZACION\t"
+        b"FECHA_EMISION\tVALOR_SIN_IMPUESTOS\tIVA\tIMPORTE_TOTAL\n"
+    )
+    fila_1 = (
+        b"Factura\t001-001-000000018\t2606202401175887187300120010010000000185269653413\t"
+        b"26/06/2024 13:43:58\t26/06/2024 00:00:00\t2202.27\t0\t2202.27\n"
+    )
+    fila_2 = (
+        b"Factura\t001-001-000000019\t2606202401175887187300120010010000000195766619615\t"
+        b"26/06/2024 13:49:13\t26/06/2024 00:00:00\t3183.33\t0\t3183.33\n"
+    )
+
+    unido = fusionar_reportes([encabezado + fila_1, encabezado + fila_2, encabezado + fila_1])
+
+    assert unido == encabezado + fila_1 + fila_2
+
+
+def test_fusionar_reportes_sin_contenido_devuelve_vacio() -> None:
+    assert fusionar_reportes([]) == b""
 
 
 # -- Formato real del reporte del portal ---------------------------------

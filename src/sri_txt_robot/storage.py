@@ -1,4 +1,4 @@
-"""Persistencia de los TXT descargados y de sus manifiestos.
+"""Persistencia de los TXT descargados, sus manifiestos y los RIDE.
 
 Dos implementaciones: disco local (desarrollo y pruebas) y Amazon S3 (producción
 en Lambda). La clave la construye :mod:`sri_txt_robot.manifest` y sigue el
@@ -6,6 +6,8 @@ patrón::
 
     {prefijo}/{ambiente}/{ruc}/{periodo}/{tipo}-recibidas-{periodo}.txt
     {prefijo}/{ambiente}/{ruc}/{periodo}/{tipo}-recibidas-{periodo}-claves.json
+    {prefijo}/{ambiente}/{ruc}/{periodo}/{tipo}-emitidas-{periodo}-{estado}.txt
+    {prefijo}/{ambiente}/{ruc}/{periodo}/{tipo}-emitidas-{periodo}-ride/{estado}/{clave}.pdf
     {prefijo}/{ambiente}/{ruc}/{periodo}/manifest.json
 """
 
@@ -38,6 +40,10 @@ class Almacenamiento(Protocol):
 
     def guardar_xml(self, clave: str, contenido: bytes) -> str:
         """Guarda un archivo XML y devuelve la clave lógica del objeto."""
+        ...
+
+    def guardar_pdf(self, clave: str, contenido: bytes) -> str:
+        """Guarda un RIDE en PDF y devuelve la clave lógica del objeto."""
         ...
 
     def existe(self, clave: str) -> bool:
@@ -87,6 +93,14 @@ class AlmacenamientoLocal:
         ruta.write_bytes(contenido)
         ruta.chmod(0o600)
         logger.info("XML guardado", extra={"clave": clave, "bytes": len(contenido)})
+        return clave
+
+    def guardar_pdf(self, clave: str, contenido: bytes) -> str:
+        ruta = self._ruta(clave)
+        ruta.parent.mkdir(parents=True, exist_ok=True)
+        ruta.write_bytes(contenido)
+        ruta.chmod(0o600)
+        logger.info("RIDE guardado", extra={"clave": clave, "bytes": len(contenido)})
         return clave
 
     def existe(self, clave: str) -> bool:
@@ -161,6 +175,18 @@ class AlmacenamientoS3:
             ServerSideEncryption="AES256",
         )
         logger.info("XML guardado en S3", extra={"clave": clave, "bytes": len(contenido)})
+        return clave
+
+    def guardar_pdf(self, clave: str, contenido: bytes) -> str:
+        destino = self._destino(clave)
+        self._cliente.put_object(
+            Bucket=self._bucket,
+            Key=destino,
+            Body=contenido,
+            ContentType="application/pdf",
+            ServerSideEncryption="AES256",
+        )
+        logger.info("RIDE guardado en S3", extra={"clave": clave, "bytes": len(contenido)})
         return clave
 
     def existe(self, clave: str) -> bool:

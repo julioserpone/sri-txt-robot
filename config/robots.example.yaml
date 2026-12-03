@@ -85,6 +85,17 @@ robots:
       - "04"   # Nota de crédito
       - "05"   # Nota de débito
       - "07"   # Comprobante de retención
+    # Tipos del flujo de comprobantes emitidos. Admite "06" (guía de
+    # remisión), que no existe en la pantalla de recibidos. Si se omite se
+    # consultan los seis tipos; en un mes completo eso son muchas consultas,
+    # así que conviene listar solo los que se necesiten.
+    tipos_emitidos:
+      - "01"
+      - "03"
+      - "04"
+      - "05"
+      - "06"
+      - "07"
     activo: true
 
   # Contribuyente persona natural: se puede configurar la cédula de 10 dígitos

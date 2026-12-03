@@ -124,10 +124,13 @@ class RobotEntry(_Base):
     password_env: str = ""
     clave_adicional: str = ""
     etiqueta: str = ""
+    #: Tipos por defecto del flujo de comprobantes recibidos.
     tipos: tuple[str, ...] = ()
+    #: Tipos por defecto del flujo de comprobantes emitidos. Admite ``06``.
+    tipos_emitidos: tuple[str, ...] = ()
     activo: bool = True
 
-    @field_validator("tipos", mode="before")
+    @field_validator("tipos", "tipos_emitidos", mode="before")
     @classmethod
     def _normalizar_tipos(cls, valor: Any) -> Any:
         if valor is None:
@@ -154,11 +157,21 @@ class RobotEntry(_Base):
         )
 
         tipos = tuple(TipoComprobante.desde_codigo(codigo) for codigo in self.tipos)
+        no_recibidos = [tipo.value for tipo in tipos if not tipo.es_recibido]
+        if no_recibidos:
+            raise ConfigError(
+                "Los tipos "
+                f"{', '.join(no_recibidos)} no existen en la pantalla de comprobantes recibidos. "
+                "Use 'tipos_emitidos' para el flujo de emitidos."
+            )
+
+        tipos_emitidos = tuple(TipoComprobante.desde_codigo(codigo) for codigo in self.tipos_emitidos)
 
         return ConfigRuc(
             ruc=self.ruc,
             credenciales=credenciales,
             tipos=tipos,
+            tipos_emitidos=tipos_emitidos,
             activo=self.activo,
             etiqueta=self.etiqueta,
         )
